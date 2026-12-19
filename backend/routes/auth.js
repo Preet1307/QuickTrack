@@ -4,7 +4,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../db');
 const asyncHandler = require('../utils/asyncHandler');
-const { sendVerificationEmail } = require('../services/email');
+const { sendVerificationEmail, sendPasswordResetEmail } = require('../services/email');
 const { requireAuth, JWT_SECRET } = require('../middleware/auth');
 
 const router = express.Router();
@@ -39,6 +39,18 @@ function frontendUrl(req) {
 
 function verificationToken(user) {
   return jwt.sign({ purpose: 'email-verification', sub: user.id }, JWT_SECRET, { expiresIn: '24h' });
+}
+
+function passwordFingerprint(passwordHash) {
+  return crypto.createHash('sha256').update(passwordHash || '').digest('hex').slice(0, 16);
+}
+
+function passwordResetToken(user) {
+  return jwt.sign({
+    purpose: 'password-reset',
+    sub: user.id,
+    pwdv: passwordFingerprint(user.passwordHash),
+  }, JWT_SECRET, { expiresIn: '1h' });
 }
 
 function googlePendingToken(googleUser) {
@@ -207,6 +219,62 @@ router.get('/verify-email', asyncHandler(async (req, res) => {
   } catch (err) {
     res.redirect(`${frontendUrl(req)}/?google_error=${encodeURIComponent('This verification link is invalid or expired.')}`);
   }
+}));
+
+router.post('/forgot-password', asyncHandler(async (req, res) => {
+  const rawEmail = req.body && req.body.email;
+  const email = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+  if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
+    return res.status(400).json({ error: 'Enter a valid email address.' });
+  }
+
+  const genericMessage = 'If an account with that email exists, we sent a password reset link.';
+  const user = await db.findUserByEmail(email);
+  if (!user || !user.email) {
+    return res.json({ message: genericMessage });
+  }
+
+  const resetUrl = `${frontendUrl(req)}/?reset_token=${encodeURIComponent(passwordResetToken(user))}`;
+  try {
+    await sendPasswordResetEmail({ email: user.email, name: user.name, resetUrl });
+  } catch (err) {
+    console.error('Password reset email failed:', err.message);
+    return res.status(503).json({ error: 'Could not send reset email right now. Please try again later.' });
+  }
+  res.json({ message: genericMessage });
+}));
+
+router.post('/reset-password', asyncHandler(async (req, res) => {
+  const { token, password } = req.body || {};
+  if (typeof token !== 'string' || !token.trim()) {
+    return res.status(400).json({ error: 'Reset token is missing or invalid.' });
+  }
+  if (typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  }
+
+  let payload;
+  try {
+    payload = jwt.verify(token.trim(), JWT_SECRET);
+  } catch (err) {
+    return res.status(400).json({ error: 'This password reset link is invalid or expired.' });
+  }
+  if (payload.purpose !== 'password-reset' || !payload.sub) {
+    return res.status(400).json({ error: 'This password reset link is invalid or expired.' });
+  }
+
+  const user = await db.findUserById(payload.sub);
+  if (!user || payload.pwdv !== passwordFingerprint(user.passwordHash)) {
+    return res.status(400).json({ error: 'This password reset link is invalid or has already been used.' });
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
+  const patch = { passwordHash };
+  if (user.email && user.emailVerified !== true) {
+    patch.emailVerified = true;
+  }
+  await db.updateUserProfile(user.id, patch);
+  res.json({ message: 'Password updated. You can now log in with your new password.' });
 }));
 
 router.post('/login', asyncHandler(async (req, res) => {

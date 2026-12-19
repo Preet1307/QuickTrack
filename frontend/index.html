@@ -50,10 +50,41 @@
       <div class="field">
         <label for="login-password">Password</label>
         <input type="password" id="login-password" autocomplete="current-password" required>
+        <div class="forgot-link-row"><a id="show-forgot">Forgot password?</a></div>
       </div>
       <button type="submit" class="btn-primary" id="login-submit">Log in</button>
       <button type="button" class="btn-google" data-google-auth>Continue with Google</button>
       <div class="auth-toggle">New here? <a id="show-register">Create an account</a></div>
+    </form>
+
+    <form class="auth-form" id="forgot-form" style="display:none;">
+      <h1>Reset password</h1>
+      <div class="auth-sub">Enter your email and we’ll send you a link to set a new password.</div>
+      <div class="auth-error" id="forgot-error"></div>
+      <div class="auth-success" id="forgot-success"></div>
+      <div class="field">
+        <label for="forgot-email">Email</label>
+        <input type="email" id="forgot-email" autocomplete="email" required>
+      </div>
+      <button type="submit" class="btn-primary" id="forgot-submit">Send reset link</button>
+      <div class="auth-toggle">Remembered it? <a id="back-to-login-from-forgot">Log in</a></div>
+    </form>
+
+    <form class="auth-form" id="reset-form" style="display:none;">
+      <h1>Set a new password</h1>
+      <div class="auth-sub">Choose a new password for your QuickTrack account.</div>
+      <div class="auth-error" id="reset-error"></div>
+      <div class="auth-success" id="reset-success"></div>
+      <div class="field">
+        <label for="reset-password">New password</label>
+        <input type="password" id="reset-password" autocomplete="new-password" minlength="6" required>
+      </div>
+      <div class="field">
+        <label for="reset-password-confirm">Confirm new password</label>
+        <input type="password" id="reset-password-confirm" autocomplete="new-password" minlength="6" required>
+      </div>
+      <button type="submit" class="btn-primary" id="reset-submit">Update password</button>
+      <div class="auth-toggle"><a id="back-to-login-from-reset">Back to log in</a></div>
     </form>
 
     <form class="auth-form" id="register-form" style="display:none;">

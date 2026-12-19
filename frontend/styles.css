@@ -118,6 +118,8 @@ input, select, textarea{font-family:inherit;}
 .btn-google:hover{background:var(--bg);border-color:var(--ink-faint);}
 .auth-toggle{text-align:center;margin-top:20px;font-size:13.5px;color:var(--ink-soft);}
 .auth-toggle a{color:var(--accent-deep);font-weight:600;cursor:pointer;text-decoration:none;}
+.forgot-link-row{text-align:right;margin-top:6px;font-size:12.5px;}
+.forgot-link-row a{color:var(--accent-deep);font-weight:600;cursor:pointer;text-decoration:none;}
 .auth-error{
   background:var(--danger-soft); color:var(--danger); border-radius:var(--radius-card);
   padding:10px 12px; font-size:13px; margin-bottom:16px; display:none;

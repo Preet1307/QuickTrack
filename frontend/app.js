@@ -57,13 +57,23 @@ async function api(path, options = {}) {
 }
 
 /* ---------------- auth screen toggling ---------------- */
-document.getElementById('show-register').onclick = () => {
-  document.getElementById('login-form').style.display = 'none';
-  document.getElementById('register-form').style.display = 'block';
+function showAuthForm(formId) {
+  ['login-form', 'register-form', 'forgot-form', 'reset-form'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = id === formId ? 'block' : 'none';
+  });
+}
+document.getElementById('show-register').onclick = () => showAuthForm('register-form');
+document.getElementById('show-login').onclick = () => showAuthForm('login-form');
+document.getElementById('show-forgot').onclick = () => {
+  document.getElementById('forgot-error').style.display = 'none';
+  document.getElementById('forgot-success').style.display = 'none';
+  showAuthForm('forgot-form');
 };
-document.getElementById('show-login').onclick = () => {
-  document.getElementById('register-form').style.display = 'none';
-  document.getElementById('login-form').style.display = 'block';
+document.getElementById('back-to-login-from-forgot').onclick = () => showAuthForm('login-form');
+document.getElementById('back-to-login-from-reset').onclick = () => {
+  window.passwordResetToken = null;
+  showAuthForm('login-form');
 };
 document.querySelectorAll('[data-google-auth]').forEach(btn => {
   btn.addEventListener('click', () => { window.location.href = API_BASE + '/auth/google'; });
@@ -149,6 +159,66 @@ document.getElementById('google-profile-form').addEventListener('submit', async 
   }
 });
 
+/* ---------------- forgot / reset password ---------------- */
+document.getElementById('forgot-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = document.getElementById('forgot-error');
+  const successBox = document.getElementById('forgot-success');
+  errBox.style.display = 'none';
+  successBox.style.display = 'none';
+  const btn = document.getElementById('forgot-submit');
+  const email = document.getElementById('forgot-email').value.trim();
+
+  btn.disabled = true; btn.textContent = 'Sending link…';
+  try {
+    const data = await api('/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+    successBox.textContent = data.message;
+    successBox.style.display = 'block';
+    e.target.reset();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.textContent = 'Send reset link';
+  }
+});
+
+document.getElementById('reset-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = document.getElementById('reset-error');
+  const successBox = document.getElementById('reset-success');
+  errBox.style.display = 'none';
+  successBox.style.display = 'none';
+  const password = document.getElementById('reset-password').value;
+  const confirm = document.getElementById('reset-password-confirm').value;
+  if (password !== confirm) {
+    errBox.textContent = 'Passwords do not match.';
+    errBox.style.display = 'block';
+    return;
+  }
+
+  const btn = document.getElementById('reset-submit');
+  btn.disabled = true; btn.textContent = 'Updating…';
+  try {
+    const data = await api('/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token: window.passwordResetToken, password }),
+    });
+    window.passwordResetToken = null;
+    e.target.reset();
+    showAuthForm('login-form');
+    document.getElementById('login-error').style.display = 'none';
+    const loginSuccess = document.getElementById('login-success');
+    loginSuccess.textContent = data.message;
+    loginSuccess.style.display = 'block';
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.textContent = 'Update password';
+  }
+});
+
 /* ---------------- login ---------------- */
 document.getElementById('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -187,6 +257,7 @@ function logout(showScreen = true) {
     document.getElementById('app-screen').style.display = 'none';
     document.getElementById('auth-screen').style.display = 'grid';
     document.getElementById('login-form').reset();
+    showAuthForm('login-form');
   }
 }
 document.getElementById('logout-btn').addEventListener('click', () => logout(true));
@@ -702,6 +773,13 @@ document.getElementById('chat-form').addEventListener('submit', async (e) => {
   const googlePending = params.get('google_pending');
   const googleError = params.get('google_error');
   const verified = params.get('verified');
+  const resetToken = params.get('reset_token');
+  if (resetToken) {
+    window.passwordResetToken = resetToken;
+    window.history.replaceState({}, document.title, window.location.pathname);
+    showAuthForm('reset-form');
+    return;
+  }
   if (googleToken) {
     token = googleToken;
     localStorage.setItem('quicktrack_token', token);
