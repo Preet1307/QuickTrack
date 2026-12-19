@@ -478,8 +478,8 @@ async function renderWeekChart() {
     data: {
       labels,
       datasets: [
-        { label: 'Consumed', data: consumedArr, backgroundColor: '#B9832B', borderRadius: 3 },
-        { label: 'Burned', data: burnedArr, backgroundColor: '#2F5233', borderRadius: 3 },
+        { label: 'Consumed', data: consumedArr, backgroundColor: '#2F5233', borderRadius: 3 },
+        { label: 'Burned', data: burnedArr, backgroundColor: '#B9832B', borderRadius: 3 },
       ],
     },
     options: {
