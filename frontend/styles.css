@@ -53,8 +53,10 @@ input, select, textarea{font-family:inherit;}
 }
 .auth-hero .brand{
   font-family:'Fraunces',serif;
-  font-size:22px;
-  font-weight:600;
+  font-size:clamp(44px, 4.5vw, 68px);
+  font-weight:700;
+  line-height:1.05;
+  letter-spacing:-0.02em;
   color:#fff;
 }
 .auth-hero .brand span{color:var(--accent);}
