@@ -24,12 +24,17 @@ function signToken(user) {
   return jwt.sign({ sub: user.id }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
 }
 
+function trimEnv(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function googleRedirectUri(req) {
-  return process.env.GOOGLE_REDIRECT_URI || `${req.protocol}://${req.get('host')}/api/auth/google/callback`;
+  return trimEnv(process.env.GOOGLE_REDIRECT_URI) || `${req.protocol}://${req.get('host')}/api/auth/google/callback`;
 }
 
 function frontendUrl(req) {
-  return process.env.FRONTEND_URL || `${req.protocol}://${req.get('host')}`;
+  const base = trimEnv(process.env.FRONTEND_URL) || `${req.protocol}://${req.get('host')}`;
+  return base.replace(/\/+$/, '');
 }
 
 function verificationToken(user) {
@@ -46,13 +51,15 @@ function googlePendingToken(googleUser) {
 }
 
 router.get('/google', (req, res) => {
-  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
+  const clientId = trimEnv(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = trimEnv(process.env.GOOGLE_CLIENT_SECRET);
+  if (!clientId || !clientSecret) {
     return res.redirect(`${frontendUrl(req)}/?google_error=${encodeURIComponent('Google sign-in is not configured yet.')}`);
   }
 
   const state = jwt.sign({ purpose: 'google-oauth', nonce: crypto.randomUUID() }, JWT_SECRET, { expiresIn: '10m' });
   const params = new URLSearchParams({
-    client_id: process.env.GOOGLE_CLIENT_ID,
+    client_id: clientId,
     redirect_uri: googleRedirectUri(req),
     response_type: 'code',
     scope: 'openid email profile',
@@ -77,20 +84,28 @@ router.get('/google/callback', asyncHandler(async (req, res) => {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         code: req.query.code,
-        client_id: process.env.GOOGLE_CLIENT_ID,
-        client_secret: process.env.GOOGLE_CLIENT_SECRET,
+        client_id: trimEnv(process.env.GOOGLE_CLIENT_ID),
+        client_secret: trimEnv(process.env.GOOGLE_CLIENT_SECRET),
         redirect_uri: googleRedirectUri(req),
         grant_type: 'authorization_code',
       }),
     });
     const tokenData = await tokenResponse.json();
-    if (!tokenResponse.ok || !tokenData.access_token) throw new Error('Google token exchange failed.');
+    if (!tokenResponse.ok || !tokenData.access_token) {
+      console.error('Google token exchange failed:', tokenData.error || tokenResponse.status, tokenData.error_description || '');
+      throw new Error('Google token exchange failed.');
+    }
 
     const profileResponse = await fetch(GOOGLE_USERINFO_URL, {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
     const googleUser = await profileResponse.json();
     if (!profileResponse.ok || !googleUser.sub || !googleUser.email || googleUser.email_verified !== true) {
+      console.error('Google userinfo check failed:', profileResponse.status, {
+        hasSub: Boolean(googleUser.sub),
+        hasEmail: Boolean(googleUser.email),
+        emailVerified: googleUser.email_verified,
+      });
       throw new Error('Google account email could not be verified.');
     }
 

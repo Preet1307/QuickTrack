@@ -1,85 +1,44 @@
 const crypto = require('crypto');
-const mysql = require('mysql2/promise');
+const { createClient } = require('@supabase/supabase-js');
 
-const pool = mysql.createPool({
-  host: process.env.DB_HOST || '127.0.0.1',
-  port: Number(process.env.DB_PORT || 3306),
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME || 'quicktrack',
-  waitForConnections: true,
-  connectionLimit: Number(process.env.DB_CONNECTION_LIMIT || 10),
-  dateStrings: true,
-  ...(process.env.DB_SSL === 'true' ? { ssl: { rejectUnauthorized: true } } : {}),
-});
+let cachedClient = null;
+let cachedKeySignature = null;
 
-const schema = [
-  `CREATE TABLE IF NOT EXISTS QTusers (
-    id CHAR(36) PRIMARY KEY,
-    name VARCHAR(120) NOT NULL,
-    username VARCHAR(60) NOT NULL UNIQUE,
-    password_hash VARCHAR(255) NULL,
-    email VARCHAR(254) NULL UNIQUE,
-    email_verified BOOLEAN NULL,
-    google_id VARCHAR(255) NULL UNIQUE,
-    age SMALLINT UNSIGNED NOT NULL,
-    height DECIMAL(5,2) NOT NULL,
-    weight DECIMAL(5,2) NOT NULL,
-    meds TEXT NOT NULL,
-    goal VARCHAR(20) NOT NULL,
-    target_goal VARCHAR(20) NULL,
-    target_weight DECIMAL(5,2) NULL,
-    target_time_value SMALLINT UNSIGNED NULL,
-    target_time_unit VARCHAR(10) NULL,
-    measurements JSON NULL,
-    created_at DATETIME(3) NOT NULL
-  ) ENGINE=InnoDB`,
-  `CREATE TABLE IF NOT EXISTS devices (
-    user_id CHAR(36) PRIMARY KEY,
-    google BOOLEAN NOT NULL DEFAULT FALSE,
-    strava BOOLEAN NOT NULL DEFAULT FALSE,
-    CONSTRAINT fk_devices_user FOREIGN KEY (user_id) REFERENCES QTusers(id) ON DELETE CASCADE
-  ) ENGINE=InnoDB`,
-  `CREATE TABLE IF NOT EXISTS logs (
-    id CHAR(36) PRIMARY KEY,
-    user_id CHAR(36) NOT NULL,
-    entry_date DATE NOT NULL,
-    type ENUM('food', 'workout') NOT NULL,
-    name VARCHAR(500) NOT NULL,
-    cal DECIMAL(10,2) NOT NULL,
-    protein DECIMAL(10,2) NULL,
-    carbs DECIMAL(10,2) NULL,
-    fat DECIMAL(10,2) NULL,
-    fiber DECIMAL(10,2) NULL,
-    nutrition_status VARCHAR(30) NULL,
-    created_at DATETIME(3) NOT NULL,
-    INDEX idx_logs_user_date (user_id, entry_date),
-    CONSTRAINT fk_logs_user FOREIGN KEY (user_id) REFERENCES QTusers(id) ON DELETE CASCADE
-  ) ENGINE=InnoDB`,
-  `CREATE TABLE IF NOT EXISTS supplements (
-    id CHAR(36) PRIMARY KEY,
-    user_id CHAR(36) NOT NULL,
-    name VARCHAR(255) NOT NULL,
-    dose VARCHAR(255) NOT NULL,
-    nutrition JSON NOT NULL,
-    created_at DATETIME(3) NOT NULL,
-    INDEX idx_supplements_user (user_id),
-    CONSTRAINT fk_supplements_user FOREIGN KEY (user_id) REFERENCES QTusers(id) ON DELETE CASCADE
-  ) ENGINE=InnoDB`,
-  `CREATE TABLE IF NOT EXISTS app_migrations (
-    name VARCHAR(100) PRIMARY KEY,
-    applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
-  ) ENGINE=InnoDB`,
-];
+function trimEnv(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function getSupabaseConfig() {
+  const url = trimEnv(process.env.SUPABASE_URL);
+  const key = trimEnv(process.env.SUPABASE_SERVICE_ROLE_KEY) || trimEnv(process.env.SUPABASE_SECRET_KEY);
+  return { url, key };
+}
+
+function getClient() {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) {
+    throw new Error(
+      'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) in backend/.env (local) or Vercel Environment Variables (production).'
+    );
+  }
+  const signature = `${url}|${key}`;
+  if (!cachedClient || cachedKeySignature !== signature) {
+    cachedClient = createClient(url, key, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+    cachedKeySignature = signature;
+  }
+  return cachedClient;
+}
 
 function toIso(value) {
   if (!value) return value;
-  if (typeof value === 'string') return new Date(`${value.replace(' ', 'T')}Z`).toISOString();
-  return value.toISOString();
-}
-
-function toMysqlDatetime(value) {
-  return new Date(value).toISOString().slice(0, 23).replace('T', ' ');
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
 }
 
 function mapUser(row) {
@@ -92,7 +51,7 @@ function mapUser(row) {
     age: Number(row.age),
     height: Number(row.height),
     weight: Number(row.weight),
-    meds: row.meds,
+    meds: row.meds ?? '',
     goal: row.goal,
     ...(row.email != null ? { email: row.email } : {}),
     ...(row.google_id != null ? { googleId: row.google_id } : {}),
@@ -101,7 +60,9 @@ function mapUser(row) {
     ...(row.target_weight != null ? { targetWeight: Number(row.target_weight) } : {}),
     ...(row.target_time_value != null ? { targetTimeValue: Number(row.target_time_value) } : {}),
     ...(row.target_time_unit != null ? { targetTimeUnit: row.target_time_unit } : {}),
-    ...(row.measurements != null ? { measurements: typeof row.measurements === 'string' ? JSON.parse(row.measurements) : row.measurements } : {}),
+    ...(row.measurements != null
+      ? { measurements: typeof row.measurements === 'string' ? JSON.parse(row.measurements) : row.measurements }
+      : {}),
     createdAt: toIso(row.created_at),
   };
 }
@@ -125,7 +86,7 @@ function mapLog(row) {
 }
 
 function mapSupplement(row) {
-  const nutrition = typeof row.nutrition === 'string' ? JSON.parse(row.nutrition) : row.nutrition;
+  const nutrition = typeof row.nutrition === 'string' ? JSON.parse(row.nutrition) : (row.nutrition || {});
   return {
     id: row.id,
     userId: row.user_id,
@@ -136,73 +97,90 @@ function mapSupplement(row) {
   };
 }
 
+function isInvalidUuidError(error) {
+  return error && error.code === '22P02';
+}
+
 async function initialize() {
-  if (!process.env.DB_NAME) {
-    throw new Error('Set DB_NAME in backend/.env to the MySQL database you created.');
+  const client = getClient();
+  const { error } = await client.from('qtusers').select('id', { count: 'exact', head: true });
+  if (error) {
+    throw new Error(`Supabase initialization failed: ${error.message}`);
   }
-  for (const statement of schema) {
-    await pool.query(statement);
-  }
-  await pool.query("UPDATE QTusers SET username = LOWER(username), email = LOWER(email) WHERE username <> LOWER(username) OR email <> LOWER(email)");
 }
 
 /* ---------------- users ---------------- */
 
 async function findUserByUsername(username) {
-  const [rows] = await pool.execute('SELECT * FROM QTusers WHERE username = LOWER(?) LIMIT 1', [username]);
-  return mapUser(rows[0]);
+  const client = getClient();
+  const { data, error } = await client
+    .from('qtusers')
+    .select('*')
+    .eq('username', String(username || '').trim().toLowerCase())
+    .maybeSingle();
+  if (error) throw error;
+  return mapUser(data);
 }
 
 async function findUserById(userId) {
-  const [rows] = await pool.execute('SELECT * FROM QTusers WHERE id = ? LIMIT 1', [userId]);
-  return mapUser(rows[0]);
+  const client = getClient();
+  const { data, error } = await client
+    .from('qtusers')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle();
+  if (error) {
+    if (isInvalidUuidError(error)) return null;
+    throw error;
+  }
+  return mapUser(data);
 }
 
 async function findUserByGoogleId(googleId) {
-  const [rows] = await pool.execute('SELECT * FROM QTusers WHERE google_id = ? LIMIT 1', [googleId]);
-  return mapUser(rows[0]);
+  const client = getClient();
+  const { data, error } = await client
+    .from('qtusers')
+    .select('*')
+    .eq('google_id', googleId)
+    .maybeSingle();
+  if (error) throw error;
+  return mapUser(data);
 }
 
 async function findUserByEmail(email) {
-  const [rows] = await pool.execute('SELECT * FROM QTusers WHERE email = LOWER(?) LIMIT 1', [email]);
-  return mapUser(rows[0]);
+  const client = getClient();
+  const { data, error } = await client
+    .from('qtusers')
+    .select('*')
+    .eq('email', String(email || '').trim().toLowerCase())
+    .maybeSingle();
+  if (error) throw error;
+  return mapUser(data);
 }
 
 async function createUser({ name, username, passwordHash, age, height, weight, meds, goal, email, googleId, emailVerified = false }) {
-  const user = {
-    id: crypto.randomUUID(),
-    name,
-    username: username.toLowerCase(),
-    passwordHash,
-    age,
-    height,
-    weight,
-    meds: meds || '',
-    goal,
-    ...(email ? { email: email.toLowerCase() } : {}),
-    ...(googleId ? { googleId } : {}),
-    ...(email ? { emailVerified } : {}),
-    createdAt: new Date().toISOString(),
-  };
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-    await connection.execute(
-      `INSERT INTO QTusers (id, name, username, password_hash, email, email_verified, google_id, age, height, weight, meds, goal, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [user.id, user.name, user.username, user.passwordHash, user.email || null,
-        user.emailVerified == null ? null : user.emailVerified, user.googleId || null,
-          user.age, user.height, user.weight, user.meds, user.goal, toMysqlDatetime(user.createdAt)]
-    );
-    await connection.execute('INSERT INTO devices (user_id) VALUES (?)', [user.id]);
-    await connection.commit();
-    return user;
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  const client = getClient();
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
+  const { data, error } = await client.rpc('create_qt_user', {
+    p_id: id,
+    p_name: name,
+    p_username: String(username).trim().toLowerCase(),
+    p_password_hash: passwordHash ?? null,
+    p_email: normalizedEmail,
+    p_email_verified: normalizedEmail ? Boolean(emailVerified) : null,
+    p_google_id: googleId || null,
+    p_age: age,
+    p_height: height,
+    p_weight: weight,
+    p_meds: meds || '',
+    p_goal: goal,
+    p_created_at: createdAt,
+  });
+  if (error) throw error;
+  const row = Array.isArray(data) ? data[0] : data;
+  return mapUser(row);
 }
 
 async function updateUserProfile(userId, fields) {
@@ -224,186 +202,358 @@ async function updateUserProfile(userId, fields) {
     targetTimeUnit: 'target_time_unit',
     measurements: 'measurements',
   };
-  const assignments = [];
-  const values = [];
+  const patch = {};
   for (const [field, value] of Object.entries(fields)) {
     const column = columns[field];
     if (!column) throw new Error(`Unsupported user profile field: ${field}`);
-    assignments.push(`${column} = ?`);
-    values.push(field === 'measurements' ? JSON.stringify(value) : value);
+    if ((field === 'username' || field === 'email') && typeof value === 'string') {
+      patch[column] = value.trim().toLowerCase();
+    } else {
+      patch[column] = value;
+    }
   }
-  if (assignments.length) {
-    values.push(userId);
-    await pool.execute(`UPDATE QTusers SET ${assignments.join(', ')} WHERE id = ?`, values);
+  if (!Object.keys(patch).length) {
+    return findUserById(userId);
   }
-  return findUserById(userId);
+  const client = getClient();
+  const { data, error } = await client
+    .from('qtusers')
+    .update(patch)
+    .eq('id', userId)
+    .select('*')
+    .maybeSingle();
+  if (error) {
+    if (isInvalidUuidError(error)) return null;
+    throw error;
+  }
+  return mapUser(data);
 }
 
 async function removeUser(userId) {
-  const [result] = await pool.execute('DELETE FROM QTusers WHERE id = ?', [userId]);
-  return result.affectedRows > 0;
+  const client = getClient();
+  const { count, error } = await client
+    .from('qtusers')
+    .delete({ count: 'exact' })
+    .eq('id', userId);
+  if (error) {
+    if (isInvalidUuidError(error)) return false;
+    throw error;
+  }
+  return (count || 0) > 0;
 }
 
 /* ---------------- logs ---------------- */
 
 async function addLogEntry(userId, { date, type, name, cal, protein, carbs, fat, fiber }) {
-  const entry = { id: crypto.randomUUID(), userId, date, type, name, cal, createdAt: new Date().toISOString() };
+  const client = getClient();
+  const entry = {
+    id: crypto.randomUUID(),
+    userId,
+    date,
+    type,
+    name,
+    cal,
+    createdAt: new Date().toISOString(),
+  };
   if (protein != null) entry.protein = protein;
   if (carbs != null) entry.carbs = carbs;
   if (fat != null) entry.fat = fat;
   if (fiber != null) entry.fiber = fiber;
-  await pool.execute(
-    `INSERT INTO logs (id, user_id, entry_date, type, name, cal, protein, carbs, fat, fiber, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [entry.id, userId, date, type, name, cal, protein ?? null, carbs ?? null, fat ?? null, fiber ?? null, toMysqlDatetime(entry.createdAt)]
-  );
+
+  const { error } = await client.from('logs').insert({
+    id: entry.id,
+    user_id: userId,
+    entry_date: date,
+    type,
+    name,
+    cal,
+    protein: protein ?? null,
+    carbs: carbs ?? null,
+    fat: fat ?? null,
+    fiber: fiber ?? null,
+    created_at: entry.createdAt,
+  });
+  if (error) throw error;
   return entry;
 }
 
 async function removeLogEntry(userId, entryId) {
-  const [result] = await pool.execute('DELETE FROM logs WHERE id = ? AND user_id = ?', [entryId, userId]);
-  return result.affectedRows > 0;
+  const client = getClient();
+  const { count, error } = await client
+    .from('logs')
+    .delete({ count: 'exact' })
+    .eq('id', entryId)
+    .eq('user_id', userId);
+  if (error) {
+    if (isInvalidUuidError(error)) return false;
+    throw error;
+  }
+  return (count || 0) > 0;
 }
 
 async function updateLogNutrition(userId, entryId, nutrition) {
-  const columns = { protein: 'protein', carbs: 'carbs', fat: 'fat', fiber: 'fiber', nutritionStatus: 'nutrition_status' };
-  const assignments = [];
-  const values = [];
+  const columns = {
+    protein: 'protein',
+    carbs: 'carbs',
+    fat: 'fat',
+    fiber: 'fiber',
+    nutritionStatus: 'nutrition_status',
+  };
+  const patch = {};
   for (const [field, value] of Object.entries(nutrition)) {
     const column = columns[field];
     if (!column) throw new Error(`Unsupported nutrition field: ${field}`);
-    assignments.push(`${column} = ?`);
-    values.push(value);
+    patch[column] = value;
   }
-  if (assignments.length) {
-    values.push(entryId, userId);
-    await pool.execute(`UPDATE logs SET ${assignments.join(', ')} WHERE id = ? AND user_id = ? AND type = 'food'`, values);
+  const client = getClient();
+  if (Object.keys(patch).length) {
+    const { data, error } = await client
+      .from('logs')
+      .update(patch)
+      .eq('id', entryId)
+      .eq('user_id', userId)
+      .eq('type', 'food')
+      .select('*')
+      .maybeSingle();
+    if (error) {
+      if (isInvalidUuidError(error)) return null;
+      throw error;
+    }
+    return mapLog(data);
   }
-  const [rows] = await pool.execute('SELECT * FROM logs WHERE id = ? AND user_id = ? AND type = ? LIMIT 1', [entryId, userId, 'food']);
-  return mapLog(rows[0]);
+  const { data, error } = await client
+    .from('logs')
+    .select('*')
+    .eq('id', entryId)
+    .eq('user_id', userId)
+    .eq('type', 'food')
+    .maybeSingle();
+  if (error) {
+    if (isInvalidUuidError(error)) return null;
+    throw error;
+  }
+  return mapLog(data);
 }
 
 async function getLogsForDate(userId, date) {
-  const [rows] = await pool.execute('SELECT * FROM logs WHERE user_id = ? AND entry_date = ? ORDER BY created_at', [userId, date]);
-  return rows.map(mapLog);
+  const client = getClient();
+  const { data, error } = await client
+    .from('logs')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('entry_date', date)
+    .order('created_at', { ascending: true });
+  if (error) throw error;
+  return (data || []).map(mapLog);
 }
 
 async function getLogsInRange(userId, startDate, endDate) {
-  const [rows] = await pool.execute(
-    'SELECT * FROM logs WHERE user_id = ? AND entry_date BETWEEN ? AND ? ORDER BY entry_date, created_at',
-    [userId, startDate, endDate]
-  );
-  return rows.map(mapLog);
+  const client = getClient();
+  const { data, error } = await client
+    .from('logs')
+    .select('*')
+    .eq('user_id', userId)
+    .gte('entry_date', startDate)
+    .lte('entry_date', endDate)
+    .order('entry_date', { ascending: true })
+    .order('created_at', { ascending: true });
+  if (error) throw error;
+  return (data || []).map(mapLog);
 }
 
 /* ---------------- devices ---------------- */
 
 async function getDevices(userId) {
-  const [rows] = await pool.execute('SELECT user_id, google, strava FROM devices WHERE user_id = ? LIMIT 1', [userId]);
-  const row = rows[0];
-  return row
-    ? { userId: row.user_id, google: Boolean(row.google), strava: Boolean(row.strava) }
+  const client = getClient();
+  const { data, error } = await client
+    .from('devices')
+    .select('user_id, google, strava')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) {
+    if (isInvalidUuidError(error)) return { userId, google: false, strava: false };
+    throw error;
+  }
+  return data
+    ? { userId: data.user_id, google: Boolean(data.google), strava: Boolean(data.strava) }
     : { userId, google: false, strava: false };
 }
 
 async function setDevice(userId, deviceKey, connected) {
   if (!['google', 'strava'].includes(deviceKey)) throw new Error('Unsupported device key.');
-  await pool.execute(
-    `INSERT INTO devices (user_id, ${deviceKey}) VALUES (?, ?)
-     ON DUPLICATE KEY UPDATE ${deviceKey} = VALUES(${deviceKey})`,
-    [userId, connected]
-  );
-  return getDevices(userId);
+  const client = getClient();
+  const current = await getDevices(userId);
+  const payload = {
+    user_id: userId,
+    google: current.google,
+    strava: current.strava,
+    [deviceKey]: Boolean(connected),
+  };
+  const { error } = await client
+    .from('devices')
+    .upsert(payload, { onConflict: 'user_id' });
+  if (error) throw error;
+  return { userId, google: payload.google, strava: payload.strava };
 }
 
+/* ---------------- supplements ---------------- */
+
 async function getSupplements(userId) {
-  const [rows] = await pool.execute('SELECT * FROM supplements WHERE user_id = ? ORDER BY created_at', [userId]);
-  return rows.map(mapSupplement);
+  const client = getClient();
+  const { data, error } = await client
+    .from('supplements')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: true });
+  if (error) throw error;
+  return (data || []).map(mapSupplement);
 }
 
 async function addSupplement(userId, supplement) {
-  const entry = { id: crypto.randomUUID(), userId, ...supplement, createdAt: new Date().toISOString() };
+  const client = getClient();
+  const entry = {
+    id: crypto.randomUUID(),
+    userId,
+    ...supplement,
+    createdAt: new Date().toISOString(),
+  };
   const nutrition = { ...supplement };
   delete nutrition.name;
   delete nutrition.dose;
-  await pool.execute(
-    'INSERT INTO supplements (id, user_id, name, dose, nutrition, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    [entry.id, userId, entry.name, entry.dose, JSON.stringify(nutrition), toMysqlDatetime(entry.createdAt)]
-  );
+
+  const { error } = await client.from('supplements').insert({
+    id: entry.id,
+    user_id: userId,
+    name: entry.name,
+    dose: entry.dose,
+    nutrition,
+    created_at: entry.createdAt,
+  });
+  if (error) throw error;
   return entry;
 }
 
 async function removeSupplement(userId, supplementId) {
-  const [result] = await pool.execute('DELETE FROM supplements WHERE id = ? AND user_id = ?', [supplementId, userId]);
-  return result.affectedRows > 0;
+  const client = getClient();
+  const { count, error } = await client
+    .from('supplements')
+    .delete({ count: 'exact' })
+    .eq('id', supplementId)
+    .eq('user_id', userId);
+  if (error) {
+    if (isInvalidUuidError(error)) return false;
+    throw error;
+  }
+  return (count || 0) > 0;
 }
 
+/* ---------------- migration helper ---------------- */
+
 async function migrateFromJson(data) {
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [markers] = await connection.execute('SELECT name FROM app_migrations WHERE name = ?', ['json-file-import-v1']);
-    if (markers.length) {
-      await connection.rollback();
-      return false;
-    }
-    const [counts] = await connection.query('SELECT (SELECT COUNT(*) FROM QTusers) AS users, (SELECT COUNT(*) FROM logs) AS logs');
-    if (Number(counts[0].users) || Number(counts[0].logs)) {
-      throw new Error('JSON import stopped: MySQL already contains user or log data.');
-    }
-    const now = new Date().toISOString();
-    for (const user of data.users || []) {
-      await connection.execute(
-        `INSERT INTO QTusers (id, name, username, password_hash, email, email_verified, google_id, age, height, weight, meds, goal,
-          target_goal, target_weight, target_time_value, target_time_unit, measurements, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [user.id, user.name, user.username.toLowerCase(), user.passwordHash || null, user.email || null,
-          user.emailVerified == null ? null : user.emailVerified, user.googleId || null, user.age, user.height, user.weight,
-          user.meds || '', user.goal || 'muscle', user.targetGoal || null, user.targetWeight ?? null,
-          user.targetTimeValue ?? null, user.targetTimeUnit || null,
-          user.measurements == null ? null : JSON.stringify(user.measurements), toMysqlDatetime(user.createdAt || now)]
-      );
-    }
-    for (const device of data.devices || []) {
-      await connection.execute(
-        `INSERT INTO devices (user_id, google, strava) VALUES (?, ?, ?)
-         ON DUPLICATE KEY UPDATE google = VALUES(google), strava = VALUES(strava)`,
-        [device.userId, Boolean(device.google), Boolean(device.strava)]
-      );
-    }
-    for (const user of data.users || []) {
-      await connection.execute('INSERT IGNORE INTO devices (user_id) VALUES (?)', [user.id]);
-    }
-    for (const entry of data.logs || []) {
-      await connection.execute(
-        `INSERT INTO logs (id, user_id, entry_date, type, name, cal, protein, carbs, fat, fiber, nutrition_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [entry.id, entry.userId, entry.date, entry.type, entry.name, entry.cal, entry.protein ?? null,
-          entry.carbs ?? null, entry.fat ?? null, entry.fiber ?? null, entry.nutritionStatus || null,
-          toMysqlDatetime(entry.createdAt || now)]
-      );
-    }
-    for (const supplement of data.supplements || []) {
-      const nutrition = { ...supplement };
-      for (const field of ['id', 'userId', 'name', 'dose', 'createdAt']) delete nutrition[field];
-      await connection.execute(
-        'INSERT INTO supplements (id, user_id, name, dose, nutrition, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [supplement.id, supplement.userId, supplement.name, supplement.dose, JSON.stringify(nutrition), toMysqlDatetime(supplement.createdAt || now)]
-      );
-    }
-    await connection.execute('INSERT INTO app_migrations (name) VALUES (?)', ['json-file-import-v1']);
-    await connection.commit();
-    return true;
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
+  const client = getClient();
+  const { data: marker, error: markerError } = await client
+    .from('app_migrations')
+    .select('name')
+    .eq('name', 'json-file-import-v1')
+    .maybeSingle();
+  if (markerError) throw markerError;
+  if (marker) return false;
+
+  const [{ count: userCount, error: userErr }, { count: logCount, error: logErr }] = await Promise.all([
+    client.from('qtusers').select('id', { count: 'exact', head: true }),
+    client.from('logs').select('id', { count: 'exact', head: true }),
+  ]);
+  if (userErr) throw userErr;
+  if (logErr) throw logErr;
+  if (Number(userCount) || Number(logCount)) {
+    throw new Error('JSON import stopped: Supabase already contains user or log data.');
   }
+
+  const now = new Date().toISOString();
+  const users = (data.users || []).map(user => ({
+    id: user.id,
+    name: user.name,
+    username: String(user.username).trim().toLowerCase(),
+    password_hash: user.passwordHash || null,
+    email: user.email ? String(user.email).trim().toLowerCase() : null,
+    email_verified: user.emailVerified == null ? null : Boolean(user.emailVerified),
+    google_id: user.googleId || null,
+    age: user.age,
+    height: user.height,
+    weight: user.weight,
+    meds: user.meds || '',
+    goal: user.goal || 'muscle',
+    target_goal: user.targetGoal || null,
+    target_weight: user.targetWeight ?? null,
+    target_time_value: user.targetTimeValue ?? null,
+    target_time_unit: user.targetTimeUnit || null,
+    measurements: user.measurements ?? null,
+    created_at: toIso(user.createdAt || now),
+  }));
+  if (users.length) {
+    const { error } = await client.from('qtusers').insert(users);
+    if (error) throw error;
+  }
+
+  const deviceMap = new Map();
+  for (const user of data.users || []) {
+    deviceMap.set(user.id, { user_id: user.id, google: false, strava: false });
+  }
+  for (const device of data.devices || []) {
+    deviceMap.set(device.userId, {
+      user_id: device.userId,
+      google: Boolean(device.google),
+      strava: Boolean(device.strava),
+    });
+  }
+  if (deviceMap.size) {
+    const { error } = await client.from('devices').upsert(Array.from(deviceMap.values()), { onConflict: 'user_id' });
+    if (error) throw error;
+  }
+
+  const logs = (data.logs || []).map(entry => ({
+    id: entry.id,
+    user_id: entry.userId,
+    entry_date: entry.date,
+    type: entry.type,
+    name: entry.name,
+    cal: entry.cal,
+    protein: entry.protein ?? null,
+    carbs: entry.carbs ?? null,
+    fat: entry.fat ?? null,
+    fiber: entry.fiber ?? null,
+    nutrition_status: entry.nutritionStatus || null,
+    created_at: toIso(entry.createdAt || now),
+  }));
+  if (logs.length) {
+    const { error } = await client.from('logs').insert(logs);
+    if (error) throw error;
+  }
+
+  const supplements = (data.supplements || []).map(supplement => {
+    const nutrition = { ...supplement };
+    for (const field of ['id', 'userId', 'name', 'dose', 'createdAt']) delete nutrition[field];
+    return {
+      id: supplement.id,
+      user_id: supplement.userId,
+      name: supplement.name,
+      dose: supplement.dose,
+      nutrition,
+      created_at: toIso(supplement.createdAt || now),
+    };
+  });
+  if (supplements.length) {
+    const { error } = await client.from('supplements').insert(supplements);
+    if (error) throw error;
+  }
+
+  const { error: markErr } = await client.from('app_migrations').insert({ name: 'json-file-import-v1' });
+  if (markErr) throw markErr;
+  return true;
 }
 
 async function close() {
-  await pool.end();
+  // Supabase client uses stateless HTTPS requests; nothing to close.
 }
 
 module.exports = {

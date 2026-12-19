@@ -12,6 +12,7 @@ const supplementsRoutes = require('./routes/supplements');
 const { requireAuth } = require('./middleware/auth');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 let databaseInitialization;
 
@@ -27,7 +28,19 @@ function initializeDatabase() {
 
 app.use(cors());
 app.use(express.json());
+app.get('/api/health', async (req, res) => {
+  try {
+    await initializeDatabase();
+    res.json({ ok: true, database: 'connected' });
+  } catch (error) {
+    console.error('Health check failed:', error.message);
+    res.status(503).json({ ok: false, database: 'unavailable' });
+  }
+});
 app.use('/api', (req, res, next) => {
+  if (req.method === 'GET' && /^\/auth\/google\/?$/.test(req.path)) {
+    return next();
+  }
   initializeDatabase().then(() => next(), next);
 });
 
@@ -37,8 +50,6 @@ app.use('/api/logs', requireAuth, logsRoutes);
 app.use('/api/devices', requireAuth, devicesRoutes);
 app.use('/api/ai', requireAuth, aiRoutes);
 app.use('/api/supplements', requireAuth, supplementsRoutes);
-
-app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 // Static frontend
 const FRONTEND_DIR = path.join(__dirname, '..', 'frontend');
@@ -61,7 +72,7 @@ if (require.main === module) {
       console.log(`QuickTrack server running at http://localhost:${PORT}`);
     });
   }).catch(error => {
-    console.error('Could not initialize MySQL:', error.message);
+    console.error('Could not initialize database:', error.message);
     db.close().finally(() => {
       process.exitCode = 1;
     });
